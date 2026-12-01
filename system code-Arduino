@@ -10,6 +10,7 @@
 #include <IRremote.hpp>
 #include <SoftwareSerial.h>
 #include <Wire.h>
+#include <math.h>
 
 // ============================================================
 // PIN DEFINITIONS
@@ -17,8 +18,18 @@
 
 // Sensors
 #define LDR_PIN       A0
-#define CO2_PIN       A1
+#define CO2_PIN       A1   // MQ-135 analog output
 #define MOISTURE_PIN  A3
+
+// MQ-135 calibration constants (adjust R0 after clean-air burn-in)
+#define MQ135_RL_KOHM     10.0
+#define MQ135_R0_KOHM     76.63
+#define MQ135_PARA        116.6020682
+#define MQ135_PARB        -2.769034857
+#define ATMOSPHERIC_CO2   410.0
+
+// SHTC3 / SHTC1 I2C address
+#define SHTC_ADDR         0x70
 
 // Infrared receiver
 #define IR_RECEIVE_PIN 8
@@ -69,6 +80,7 @@ int moistureValue = 0;
 
 float temperature = 0.0;
 float humidity = 0.0;
+bool shtcConnected = false;
 
 // ============================================================
 // RELAYS AND LCD STATE
@@ -98,16 +110,55 @@ unsigned long lastMarqueeScroll = 0;
 unsigned long lastIrPressTime = 0;
 
 // ============================================================
-// WELCOME MESSAGE
+// CONTINUOUS SENSOR MARQUEE MESSAGE
 // ============================================================
 
 int marqueeIndex = 0;
 
-const char welcomeText[] =
-  "   we are pleased to have here with us and welcome to "
-  "smartmushroom farm a product of JHUB .   ";
+char liveTickerText[176];
+int liveTickerLen = 0;
 
-const int welcomeLen = sizeof(welcomeText) - 1;
+const char welcomePrefix[] =
+  "SmartMushroom Farm (JHUB) | ";
+
+void buildLiveTickerText() {
+
+  char tempBuf[10];
+  char humBuf[10];
+  char rlyBuf[6];
+
+  if (shtcConnected) {
+    dtostrf(temperature, 4, 1, tempBuf);
+    dtostrf(humidity, 4, 1, humBuf);
+  } else {
+    snprintf(tempBuf, sizeof(tempBuf), "N/A");
+    snprintf(humBuf, sizeof(humBuf), "N/A");
+  }
+
+  for (int i = 0; i < 5; i++) {
+    rlyBuf[i] = (relayState & (1 << i)) ? '1' : '0';
+  }
+  rlyBuf[5] = '\0';
+
+  snprintf(
+    liveTickerText,
+    sizeof(liveTickerText),
+    "%sCO2:%dppm | Moist:%d | Temp:%sC | Hum:%s%% | LDR:%d | RLY:%s   ",
+    welcomePrefix,
+    co2Value,
+    moistureValue,
+    tempBuf,
+    humBuf,
+    ldrValue,
+    rlyBuf
+  );
+
+  liveTickerLen = strlen(liveTickerText);
+
+  if (liveTickerLen > 0 && marqueeIndex >= liveTickerLen) {
+    marqueeIndex = marqueeIndex % liveTickerLen;
+  }
+}
 
 // ============================================================
 // SHIFT REGISTER HELPERS
@@ -237,51 +288,123 @@ void updateRelays(byte state) {
     SR2_STCP_PIN,
     (byte)~relayState
   );
+
+  buildLiveTickerText();
 }
 
 // ============================================================
-// AHT20 / DHT20 I2C TEMPERATURE AND HUMIDITY
+// MQ-135 CO2 SENSOR READING
 // ============================================================
+
+int readMQ135Ppm() {
+
+  int rawAdc = analogRead(CO2_PIN);
+
+  if (rawAdc <= 0) {
+    return 0;
+  }
+
+  if (rawAdc >= 1023) {
+    return 9999;
+  }
+
+  float rs = MQ135_RL_KOHM * ((1023.0 / (float)rawAdc) - 1.0);
+  float ratio = rs / MQ135_R0_KOHM;
+  float ppm = MQ135_PARA * pow(ratio, MQ135_PARB) + ATMOSPHERIC_CO2;
+
+  if (ppm < 0.0) {
+    ppm = 0.0;
+  }
+
+  return (int)round(ppm);
+}
+
+// ============================================================
+// SHTC3 / SHTC1 I2C TEMPERATURE AND HUMIDITY (ADDRESS 0x70)
+// With CRC-8 verification and disconnected-bus protection
+// ============================================================
+
+uint8_t shtcCrc8(const uint8_t* data, uint8_t len) {
+  uint8_t crc = 0xFF;
+  for (uint8_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (uint8_t bit = 8; bit > 0; bit--) {
+      if (crc & 0x80) {
+        crc = (crc << 1) ^ 0x31;
+      } else {
+        crc <<= 1;
+      }
+    }
+  }
+  return crc;
+}
 
 void readI2CDHT() {
 
-  Wire.beginTransmission(0x38);
-
-  Wire.write(0xAC);
-  Wire.write(0x33);
-  Wire.write(0x00);
-
-  if (Wire.endTransmission() == 0) {
-
-    delay(80);
-
-    Wire.requestFrom(0x38, 6);
-
-    if (Wire.available() >= 6) {
-
-      byte data[6];
-
-      for (int i = 0; i < 6; i++) {
-        data[i] = Wire.read();
-      }
-
-      uint32_t rawHum =
-        (((uint32_t)data[1] << 12) |
-         ((uint32_t)data[2] << 4) |
-         (data[3] >> 4));
-
-      uint32_t rawTemp =
-        ((((uint32_t)data[3] & 0x0F) << 16) |
-         ((uint32_t)data[4] << 8) |
-         data[5]);
-
-      humidity =
-        ((float)rawHum / 1048576.0) * 100.0;
-
-      temperature =
-        (((float)rawTemp / 1048576.0) * 200.0) - 50.0;
-    }
+  // 1. Wake up sensor from sleep mode (0x3517)
+  Wire.beginTransmission(SHTC_ADDR);
+  Wire.write(0x35);
+  Wire.write(0x17);
+  if (Wire.endTransmission() != 0) {
+    shtcConnected = false;
+    temperature = 0.0;
+    humidity = 0.0;
+    return;
   }
+  delay(1);
+
+  // 2. Trigger measurement: Normal power, clock stretching, T first (0x7CA2)
+  Wire.beginTransmission(SHTC_ADDR);
+  Wire.write(0x7C);
+  Wire.write(0xA2);
+  if (Wire.endTransmission() != 0) {
+    shtcConnected = false;
+    temperature = 0.0;
+    humidity = 0.0;
+    return;
+  }
+
+  delay(15);
+
+  // 3. Request all 6 bytes and verify exact count
+  uint8_t bytesReceived = Wire.requestFrom((uint8_t)SHTC_ADDR, (uint8_t)6);
+  if (bytesReceived != 6 || Wire.available() < 6) {
+    while (Wire.available()) {
+      Wire.read();
+    }
+    shtcConnected = false;
+    temperature = 0.0;
+    humidity = 0.0;
+    return;
+  }
+
+  uint8_t buf[6];
+  for (uint8_t i = 0; i < 6; i++) {
+    buf[i] = Wire.read();
+  }
+
+  // 4. Verify CRC-8 for Temperature (buf[0..1] vs buf[2]) and Humidity (buf[3..4] vs buf[5])
+  bool tempOk = (shtcCrc8(buf, 2) == buf[2]);
+  bool humOk  = (shtcCrc8(&buf[3], 2) == buf[5]);
+
+  if (tempOk && humOk) {
+    uint16_t rawTemp = ((uint16_t)buf[0] << 8) | buf[1];
+    uint16_t rawHum  = ((uint16_t)buf[3] << 8) | buf[4];
+
+    temperature = -45.0f + 175.0f * ((float)rawTemp / 65535.0f);
+    humidity    = 100.0f * ((float)rawHum / 65535.0f);
+    shtcConnected = true;
+  } else {
+    shtcConnected = false;
+    temperature = 0.0;
+    humidity = 0.0;
+  }
+
+  // 5. Put sensor back to sleep (0xB098)
+  Wire.beginTransmission(SHTC_ADDR);
+  Wire.write(0xB0);
+  Wire.write(0x98);
+  Wire.endTransmission();
 }
 
 // ============================================================
@@ -294,23 +417,27 @@ void updateLCDDisplay() {
   delay(2);
 
   // ----------------------------------------------------------
-  // PAGE 0: WELCOME MESSAGE
+  // PAGE 0: CONTINUOUS MOVING SENSOR STREAM
   // ----------------------------------------------------------
 
   if (currentLcdPage == 0) {
 
     setLcdCursor(0, 0);
 
-    lcdPrintString("SmartMushroom");
+    lcdPrintString("SmartMushroom Live");
 
     setLcdCursor(0, 1);
 
     char buffer[17];
 
-    for (int i = 0; i < 16; i++) {
-
-      buffer[i] =
-        welcomeText[(marqueeIndex + i) % welcomeLen];
+    if (liveTickerLen > 0) {
+      for (int i = 0; i < 16; i++) {
+        buffer[i] = liveTickerText[(marqueeIndex + i) % liveTickerLen];
+      }
+    } else {
+      for (int i = 0; i < 16; i++) {
+        buffer[i] = ' ';
+      }
     }
 
     buffer[16] = '\0';
@@ -327,14 +454,22 @@ void updateLCDDisplay() {
     setLcdCursor(0, 0);
 
     lcdPrintString("Temp : ");
-    lcdPrintString(String(temperature, 1).c_str());
-    lcdPrintString("C");
+    if (shtcConnected) {
+      lcdPrintString(String(temperature, 1).c_str());
+      lcdPrintString("C");
+    } else {
+      lcdPrintString("N/A");
+    }
 
     setLcdCursor(0, 1);
 
     lcdPrintString("Humid: ");
-    lcdPrintString(String(humidity, 1).c_str());
-    lcdPrintString("%");
+    if (shtcConnected) {
+      lcdPrintString(String(humidity, 1).c_str());
+      lcdPrintString("%");
+    } else {
+      lcdPrintString("N/A");
+    }
   }
 
   // ----------------------------------------------------------
@@ -467,9 +602,9 @@ void processActuatorCommand(String cmd) {
 
   updateRelays(relayState);
 
-  // Refresh the LCD if a relay-related page is active.
+  // Refresh the LCD if a relay-related page or live page is active.
 
-  if (currentLcdPage == 4 || currentLcdPage == 3) {
+  if (currentLcdPage == 4 || currentLcdPage == 3 || currentLcdPage == 0) {
 
     updateLCDDisplay();
   }
@@ -487,12 +622,15 @@ void processActuatorCommand(String cmd) {
 
 void sendTelemetry() {
 
+  String tempJson = shtcConnected ? String(temperature, 1) : "null";
+  String humJson  = shtcConnected ? String(humidity, 1) : "null";
+
   String telemetry =
-    "{\"CO2\":" + String(co2Value) +
-    ",\"MST\":" + String(moistureValue) +
-    ",\"LDR\":" + String(ldrValue) +
-    ",\"TMP\":" + String(temperature, 1) +
-    ",\"HUM\":" + String(humidity, 1) +
+    "{\"co2\":" + String(co2Value) +
+    ",\"moisture\":" + String(moistureValue) +
+    ",\"light\":" + String(ldrValue) +
+    ",\"temperature\":" + tempJson +
+    ",\"humidity\":" + humJson +
     ",\"RLY\":" + String(relayState) +
     "}";
 
@@ -524,7 +662,7 @@ void setup() {
   pinMode(BT_STATE_PIN, INPUT);
 
   // ----------------------------------------------------------
-  // I2C BUS: TEMPERATURE / HUMIDITY SENSOR
+  // I2C BUS: SHTC3 / SHTC1 TEMPERATURE & HUMIDITY SENSOR
   // ----------------------------------------------------------
 
   Wire.begin();
@@ -570,6 +708,7 @@ void setup() {
   // INITIAL DISPLAY
   // ----------------------------------------------------------
 
+  buildLiveTickerText();
   updateLCDDisplay();
 
   lastIrPressTime = millis();
@@ -591,15 +730,21 @@ void loop() {
 
     ldrValue = analogRead(LDR_PIN);
 
-    co2Value = analogRead(CO2_PIN);
+    co2Value = readMQ135Ppm();
 
     moistureValue = analogRead(MOISTURE_PIN);
 
     readI2CDHT();
+
+    buildLiveTickerText();
+
+    if (currentLcdPage != 0) {
+      updateLCDDisplay();
+    }
   }
 
   // ----------------------------------------------------------
-  // 2. AUTO-SCROLL WELCOME MESSAGE
+  // 2. AUTO-SCROLL CONTINUOUS SENSOR STREAM
   // ----------------------------------------------------------
 
   if (
@@ -609,14 +754,15 @@ void loop() {
 
     lastMarqueeScroll = millis();
 
-    marqueeIndex =
-      (marqueeIndex + 1) % welcomeLen;
+    if (liveTickerLen > 0) {
+      marqueeIndex = (marqueeIndex + 1) % liveTickerLen;
+    }
 
     updateLCDDisplay();
   }
 
   // ----------------------------------------------------------
-  // 3. RETURN TO WELCOME PAGE AFTER 10 SECONDS
+  // 3. RETURN TO CONTINUOUS SENSOR PAGE AFTER 10 SECONDS
   // ----------------------------------------------------------
 
   if (
@@ -734,7 +880,7 @@ void loop() {
     String btCmd = btSerial.readStringUntil('\n');
 
     processActuatorCommand(btCmd);
-  }6
+  }
 
   // ----------------------------------------------------------
   // 7. SEND TELEMETRY EVERY SECOND
